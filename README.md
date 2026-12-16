@@ -10,7 +10,7 @@ Multiple GPU-consuming processes (llama.cpp, whisper, vLLM, training jobs) compe
 
 - All coordination happens through a single JSON state file — no daemon required
 - Processes coordinate via file locking (held only during reads/writes, not for lease duration)
-- Dead processes are automatically cleaned up via PID checking
+- Dead processes are automatically cleaned up via PID checking; on Linux, leases from before a reboot are dropped too
 - Priority queue determines which waiter gets resources next
 - Reclaimable leases allow loaded models to be preempted by higher-priority work
 

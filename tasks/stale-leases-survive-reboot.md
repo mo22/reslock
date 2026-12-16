@@ -1,7 +1,7 @@
 # Leases survive a reboot when their PID is reused by a thread
 
 Found 2026-12-16 on kirk (isidore `reslock-reclaim-stuck`, event `isidore:fleet:7d10ade8...`), reslock 0.12.3.
-**Status: fixed in the repo 2026-12-16, not released and not rolled out** (both need Moritz's OK).
+**Status: released as v0.12.4 on 2026-12-16 (PyPI artifact verified on Linux). Not rolled out; kirk still runs 0.12.3.**
 
 - `/var/lib/reslock/state.json` is persistent. After the 18:24:55 CET reboot it still held 9 leases (83348 MB) acquired
   09:46-16:12 UTC by the pre-boot aiserver, pid 13750.
@@ -32,7 +32,7 @@ Kirk's clock at this boot (read-only check): RTC in UTC, chrony logged no step, 
 
 Open:
 
-- Moritz: release (version bump, GitHub release) and rollout. State-compatible with 0.12.x, so no lockstep is needed;
+- Rollout to kirk (aiserver, scriba images), needs Moritz's OK. State-compatible with 0.12.x, so no lockstep is needed;
   stale leases go as soon as one updated consumer touches the file.
 - Moritz: PID reuse by another process within the same boot is NOT covered. It needs the start time on the lease,
   i.e. schema 6 (all consumers at once, plus isidore's `expect_schema_version: 5`). Recommendation: no bump for this

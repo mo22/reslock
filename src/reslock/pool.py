@@ -5,8 +5,9 @@ import contextlib
 import logging
 import os
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -63,6 +64,50 @@ tripwire exists for sat at ~18000 of 24576 MB — **27 %** low, an order of
 magnitude past any driver reserve, so 5 % separates the two cases with room
 to spare in both directions.
 """
+
+RECLAIM_GRACE_SEC = 10.0
+"""How long a lease marked for reclaim counts as already evicted.
+
+Holders need a few seconds to notice the mark and unload, and waiters poll
+every 0.25-1 s. Without this, every tick in between would mark further leases.
+After the grace the holder is assumed stuck (or busy) and the waiter looks for
+other leases, so it never starves behind one that does not leave.
+
+The value has an upper bound outside this repo: scriba's acquire loop gives up
+after 30 s while unmarked idle leases exist, so the second round has to start
+well before that. aiserver may keep a worker that only just went idle for up to
+20 s; such a holder outlives the grace and costs one extra eviction.
+"""
+
+RECLAIM_SETTLE_SEC = 3.0
+"""How long the VRAM of a lease that just disappeared is still credited.
+
+Holders release the lease after freeing the VRAM, but a waiter's NVML reading
+can be older than the state it is compared with: it is cached for 1 s and taken
+before the file lock. In that window the lease is gone, the card still reads
+full, and the waiter would mark the next lease for a gap that is already closed.
+"""
+
+
+@dataclass
+class _LeaseWatch:
+    """What one waiter saw on its previous tick, to notice leases disappearing.
+
+    Process-local on purpose: it needs no state-file field, so waiters of
+    different reslock versions can share a host.
+    """
+
+    seen: dict[str, Lease] = field(default_factory=dict[str, Lease])
+    gone: list[tuple[float, Lease]] = field(default_factory=list[tuple[float, Lease]])
+
+    def observe(self, leases: list[Lease]) -> list[Lease]:
+        """Record the current leases; return those gone for < RECLAIM_SETTLE_SEC."""
+        now = time.monotonic()
+        current = {ls.id: ls for ls in leases}
+        self.gone = [(t, ls) for t, ls in self.gone if now - t < RECLAIM_SETTLE_SEC]
+        self.gone += [(now, ls) for id_, ls in self.seen.items() if id_ not in current]
+        self.seen = current
+        return [ls for _, ls in self.gone]
 
 
 def _utcnow() -> datetime:
@@ -666,6 +711,7 @@ class ResourcePool:
     def __init__(self, path: str | Path | None = None) -> None:
         self._path = Path(path) if path else DEFAULT_STATE_PATH
         self._host_pid = _detect_host_pid()
+        self._lease_watches: dict[str, _LeaseWatch] = {}
         ensure_state_file(self._path)
 
     @contextmanager
@@ -1119,6 +1165,10 @@ class ResourcePool:
         nvml_for_gate: dict[str, int] | None = nvml_free
         nvml_gate_unreachable = False
 
+        # Kept on the pool, not passed in: aiserver and scriba drive
+        # ``_enqueue`` / ``_try_promote`` / ``_remove_from_queue`` themselves.
+        watch = self._lease_watches.setdefault(entry_id, _LeaseWatch())
+
         result: list[LeaseHandle] = []
 
         def _promote(state: State) -> None:
@@ -1131,6 +1181,7 @@ class ResourcePool:
                     break
             if own_entry is None:
                 return
+            settling = watch.observe(state.leases)
 
             # Higher-priority gate. A higher-pri pending entry only blocks us
             # if it could *actually* be promoted on its own next tick — i.e.
@@ -1223,16 +1274,49 @@ class ResourcePool:
                 non_gpu=non_gpu,
                 nvml_free=nvml_free,
                 disk_free=disk_free,
+                settling=settling,
             )
 
         transact(self._path, _promote)
-        return result[0] if result else None
+        if result:
+            self._lease_watches.pop(entry_id, None)
+            return result[0]
+        return None
 
     def _remove_from_queue(self, queue_id: str) -> None:
+        self._lease_watches.pop(queue_id, None)
+
         def _remove(state: State) -> None:
             state.queue = [e for e in state.queue if e.id != queue_id]
 
         transact(self._path, _remove)
+
+
+def _is_leaving(lease: Lease, now: datetime) -> bool:
+    """True while a lease marked for reclaim can still be expected to go.
+
+    An unknown ``reclaim_requested_at`` counts as overdue. ``abs`` bounds the
+    wait if the wall clock was stepped back after the mark.
+    """
+    if not lease.reclaim_requested or lease.reclaim_requested_at is None:
+        return False
+    return abs((now - lease.reclaim_requested_at).total_seconds()) < RECLAIM_GRACE_SEC
+
+
+def _gpus_of(lease: Lease) -> set[str]:
+    return {u for k in lease.resources if (u := parse_gpu_vram_key(k)) is not None}
+
+
+def _effective_gpu_free(state: State, nvml_free: dict[str, int] | None) -> dict[str, int]:
+    """Free VRAM per GPU as placement sees it: ``min(internal, NVML)``.
+
+    GPUs the driver does not report to this process are left out: no eviction
+    there can help it, placement will never pick them.
+    """
+    per_gpu = state.per_gpu_free()
+    if nvml_free is None:
+        return per_gpu
+    return {u: min(free, nvml_free[u]) for u, free in per_gpu.items() if u in nvml_free}
 
 
 def _request_reclaim_to_resolve(
@@ -1244,107 +1328,151 @@ def _request_reclaim_to_resolve(
     non_gpu: dict[str, int],
     nvml_free: dict[str, int] | None,
     disk_free: dict[str, int] | None = None,
+    settling: Sequence[Lease] = (),
 ) -> None:
-    """Walk *relevant* reclaimable leases in priority order; mark each for
-    reclaim until the request becomes resolvable.
+    """Mark about as many idle reclaimable leases as the request needs.
 
-    Relevance filter: only leases holding capacity on a key that contributes
-    to the actual shortfall are considered. Specifically:
+    Runs on every poll tick of every waiter. The eviction is simulated: a lease
+    that goes gives back its reservation in the internal accounting AND in the
+    NVML reading. Without the second part the simulation never succeeds, because
+    an idle model worker really holds its VRAM; up to 0.12.4 every waiter
+    therefore marked every idle lease on every short card.
 
-    * Non-GPU keys: any key the request demands more of than is currently
-      available.
-    * GPU keys: any GPU UUID whose effective free (``min(internal, NVML)``
-      when NVML data is present) is below ``vram_mb_each`` — eviction of a
-      lease holding capacity there could plausibly raise that GPU above the
-      threshold.
+    Already on their way out, and so part of the simulation from the start:
+    leases marked less than ``RECLAIM_GRACE_SEC`` ago (by any waiter), and
+    *settling* ones that just disappeared. If they suffice, nothing is marked.
 
-    Reclaimables on GPUs that already qualify are skipped: evicting them
-    can only reduce eligibility. Reclaimables that hold none of the
-    shortfall keys (e.g. RAM-only leases when the gap is GPU VRAM) are
-    skipped: their eviction can't close the gap. This avoids spurious
-    cascading reclaim across unrelated workloads when the gap is
-    irrecoverable (external process holding VRAM with no reslock lease).
+    Candidates are idle (no active ``QueueEntry``, evicting mid-work would
+    orphan requests), not yet marked, and hold something the request is short
+    of. They are added lowest priority first until the request resolves, then
+    every lease that turned out unnecessary is dropped again, highest priority
+    first. The second step matters for multiple cards: the walk also collects
+    leases on cards it never completes.
 
-    Skips leases with an active ``QueueEntry`` attached — evicting mid-work
-    would orphan in-flight requests. With NVML data, marks reclaim even when
-    the union of evictions can't fully cover the gap (partial=True semantics):
-    the gap may include external (unaccounted) consumers that reslock can
-    never reclaim, but freeing what we *can* free is still useful — the lease
-    may grant on a later poll once the external process exits.
+    The simulation relies on what leases declare, and both directions of error
+    are corrected by later ticks, against a fresh NVML reading:
 
-    Without NVML data the gap is purely internal accounting, which is
-    deterministic — partial eviction would be pointless churn, so we only
-    mark reclaim when the union of evictions fully covers.
+    * Too little (whisper: 3000 MB leased, 4020 MB used): if the declared sizes
+      do not suffice, a card cleared of all its idle leases is assumed to have
+      its whole unleased capacity free.
+    * Too much, or an external process on the card: the card stays short with
+      nothing left to evict, so the next tick picks other cards.
+
+    If not even that resolves, the request cannot be served right now (external
+    process, busy or pinned leases). With NVML data all candidates are marked
+    then: the blocker may leave, and leases that are busy in turn would
+    otherwise never be idle at the same moment. Without NVML data the gap is
+    plain accounting, so nothing is marked.
     """
+    now = _utcnow()
+    leaving = [ls for ls in state.leases if _is_leaving(ls, now)]
+
+    def _after(
+        evicted: Sequence[Lease], keep: Sequence[Lease] | None = None
+    ) -> tuple[State, dict[str, int] | None]:
+        """State and NVML reading once *evicted* (and all leaving) leases are gone.
+
+        With *keep* (the candidates that stay), cards holding none of them are
+        assumed free up to their unleased capacity.
+        """
+        gone = [*leaving, *evicted]
+        gone_ids = {ls.id for ls in gone}
+        sim = State(
+            version=state.version,
+            resources=dict(state.resources),
+            leases=[ls for ls in state.leases if ls.id not in gone_ids],
+        )
+        if nvml_free is None:
+            return sim, None
+        credited = dict(nvml_free)
+        cleared: set[str] = set()
+        for lease in [*settling, *gone]:
+            for uuid_str in _gpus_of(lease) & credited.keys():
+                key = gpu_vram_key(uuid_str)
+                credited[uuid_str] = min(
+                    credited[uuid_str] + lease.resources[key], state.resources.get(key, 0)
+                )
+                cleared.add(uuid_str)
+        if keep is not None:
+            internal = sim.per_gpu_free()
+            for uuid_str in cleared.difference(*(_gpus_of(ls) for ls in keep)):
+                credited[uuid_str] = max(credited[uuid_str], internal.get(uuid_str, 0))
+        return sim, credited
+
+    def _resolves(sim: State, nvml: dict[str, int] | None) -> bool:
+        resolved = sim.try_resolve_request(
+            vram_mb=vram_mb,
+            vram_mb_each=vram_mb_each,
+            num_gpus=num_gpus,
+            non_gpu=non_gpu,
+            nvml_free=nvml,
+            disk_free=disk_free,
+        )
+        return resolved is not None
+
+    base_state, base_nvml = _after([])
     relevant_keys = _shortfall_keys(
-        state,
+        base_state,
         vram_mb=vram_mb,
         vram_mb_each=vram_mb_each,
         num_gpus=num_gpus,
         non_gpu=non_gpu,
-        nvml_free=nvml_free,
+        nvml_free=base_nvml,
         disk_free=disk_free,
     )
-    if not relevant_keys:
-        return
-
     active_ids = state.active_lease_ids()
-    candidates = sorted(
-        [
-            ls
-            for ls in state.leases
-            if ls.reclaimable
-            and not ls.reclaim_requested
-            and ls.id not in active_ids
-            and any(k in ls.resources for k in relevant_keys)
-        ],
-        key=lambda ls: ls.priority,
-    )
+    candidates = [
+        ls
+        for ls in state.leases
+        if ls.reclaimable
+        and not ls.reclaim_requested
+        and ls.id not in active_ids
+        and any(k in ls.resources for k in relevant_keys)
+    ]
     if not candidates:
         return
 
-    def _resolves_with(evicted: set[str]) -> bool:
-        tmp = State(
-            version=state.version,
-            resources=dict(state.resources),
-            leases=[ls for ls in state.leases if ls.id not in evicted],
-        )
-        return (
-            tmp.try_resolve_request(
-                vram_mb=vram_mb,
-                vram_mb_each=vram_mb_each,
-                num_gpus=num_gpus,
-                non_gpu=non_gpu,
-                nvml_free=nvml_free,
-                disk_free=disk_free,
-            )
-            is not None
-        )
+    def _enough(evicted: Sequence[Lease], assume_cleared: bool) -> bool:
+        if not assume_cleared:
+            return _resolves(*_after(evicted))
+        ids = {ls.id for ls in evicted}
+        return _resolves(*_after(evicted, keep=[ls for ls in candidates if ls.id not in ids]))
 
-    evicted: set[str] = set()
-    found = False
-    for lease in candidates:
-        evicted.add(lease.id)
-        if _resolves_with(evicted):
-            found = True
-            break
+    def _pick(assume_cleared: bool) -> list[Lease] | None:
+        # Within a priority, start on the card closest to being free. Under
+        # assume_cleared that means after evicting everything on it, so a card
+        # with a large external consumer comes last.
+        free = _effective_gpu_free(*_after(candidates if assume_cleared else []))
+        chosen: list[Lease] = []
+        for lease in sorted(
+            candidates,
+            key=lambda ls: (ls.priority, -max((free.get(u, 0) for u in _gpus_of(ls)), default=0)),
+        ):
+            chosen.append(lease)
+            if _enough(chosen, assume_cleared):
+                break
+        else:
+            return None
+        for lease in reversed(chosen[:-1]):
+            rest = [ls for ls in chosen if ls is not lease]
+            if _enough(rest, assume_cleared):
+                chosen = rest
+        return chosen
 
-    if not found and nvml_free is None:
-        # Pure internal-accounting shortfall and we couldn't cover even by
-        # evicting everything reclaimable — eviction won't help, no churn.
-        return
+    if _enough([], False) or _enough([], True):
+        return  # what is already leaving suffices, wait for it
+    chosen = _pick(False) or _pick(True)
+    if chosen is None:
+        if nvml_free is None:
+            return
+        chosen = candidates
 
-    for lease in state.leases:
-        if lease.id in evicted:
-            lease.reclaim_requested = True
-            # Stamps the False→True transition only, because `candidates`
-            # above filters out leases that already have reclaim_requested.
-            # That filter is load-bearing for this field, not just an
-            # optimisation: this function runs on every poll tick of every
-            # waiter, so re-stamping would keep a nine-day-old pending reclaim
-            # reading as milliseconds old — destroying exactly the signal the
-            # timestamp exists to carry.
-            lease.reclaim_requested_at = datetime.now(timezone.utc)
+    for lease in chosen:
+        # Only ever a False->True transition, ``candidates`` excludes marked
+        # leases. Re-stamping on every tick would keep a nine-day-old pending
+        # reclaim reading as milliseconds old, and it would renew the grace.
+        lease.reclaim_requested = True
+        lease.reclaim_requested_at = now
 
 
 def _shortfall_keys(
@@ -1382,10 +1510,7 @@ def _shortfall_keys(
         num_gpus=num_gpus,
     )
     if gpu_asks:
-        per_gpu = state.per_gpu_free()
-        if nvml_free is not None:
-            per_gpu = {u: min(free, nvml_free.get(u, 0)) for u, free in per_gpu.items()}
-        for uuid_str, free in per_gpu.items():
+        for uuid_str, free in _effective_gpu_free(state, nvml_free).items():
             if free < gpu_asks[0]:
                 keys.add(gpu_vram_key(uuid_str))
     return keys
